@@ -2,14 +2,14 @@
  * @name SensCritique Ratings
  * @description Display SensCritique community ratings on movie/series posters with seen status
  * @updateUrl none
- * @version 2.0.0
+ * @version 2.1.0
  * @author Claude & Adrien
  */
 
 (function() {
     'use strict';
 
-    console.log('[SC] Plugin starting v2.0.0');
+    console.log('[SC] Plugin starting v2.1.0');
 
     const SENSCRITIQUE_API = 'https://gql.senscritique.com/graphql';
     const CINEMETA_API = 'https://v3-cinemeta.strem.io/meta';
@@ -37,56 +37,69 @@
     }`;
 
     // Query to get user info for a product (requires auth)
+    // Note: date_done is on Product directly, not inside userInfos
     const PRODUCT_QUERY = `query($id:Int!){
         product(id:$id){
             id
-            userInfos{
-                isDone
-                dateDone
-                rating
-                isWished
-            }
+            date_done
+            myRating
         }
     }`;
 
-    // Mutations
-    const PRODUCT_DONE_MUTATION = `mutation($productId:Int!){productDone(productId:$productId){id}}`;
-    const PRODUCT_UNDONE_MUTATION = `mutation($productId:Int!){productUndone(productId:$productId)}`;
+    // Mutations - setDateDone requires productId and date (YYYY-MM-DD format)
+    const SET_DATE_DONE_MUTATION = `mutation($productId:Int!,$date:String!){setDateDone(productId:$productId,date:$date)}`;
+    const UNSET_PROGRESSION_MUTATION = `mutation($productId:Int!){unsetTvShowProgression(productId:$productId)}`;
 
     // ==================== Authentication ====================
 
+    function getRefreshToken() {
+        return localStorage.getItem('sc_refresh_token') || null;
+    }
+
     async function getAccessToken() {
-        const refreshToken = localStorage.getItem('sc_refresh_token');
-        if (!refreshToken) return null;
+        const refreshToken = getRefreshToken();
+        if (!refreshToken) {
+            console.log('[SC] No refresh token found in localStorage');
+            return null;
+        }
+        console.log('[SC] Refresh token found:', refreshToken.substring(0, 30) + '...');
 
         const expiry = parseInt(localStorage.getItem('sc_token_expiry') || '0');
         const accessToken = localStorage.getItem('sc_access_token');
 
         // Return cached token if still valid (with 1 min buffer)
         if (accessToken && Date.now() < expiry - 60000) {
+            console.log('[SC] Using cached access token, expires in', Math.round((expiry - Date.now()) / 1000), 'seconds');
             return accessToken;
         }
 
         // Refresh the token
         try {
             console.log('[SC] Refreshing access token...');
+            const body = new URLSearchParams();
+            body.append('grant_type', 'refresh_token');
+            body.append('refresh_token', refreshToken);
+
             const res = await fetch(
                 `https://securetoken.googleapis.com/v1/token?key=${FIREBASE_API_KEY}`,
                 {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                    body: `grant_type=refresh_token&refresh_token=${refreshToken}`
+                    body: body.toString()
                 }
             );
-            const data = await res.json();
 
-            if (data.access_token) {
-                localStorage.setItem('sc_access_token', data.access_token);
-                localStorage.setItem('sc_token_expiry', String(Date.now() + data.expires_in * 1000));
-                console.log('[SC] Token refreshed successfully');
-                return data.access_token;
+            console.log('[SC] Token refresh response status:', res.status);
+            const data = await res.json();
+            console.log('[SC] Token refresh response keys:', Object.keys(data));
+
+            if (data.id_token) {
+                localStorage.setItem('sc_access_token', data.id_token);
+                localStorage.setItem('sc_token_expiry', String(Date.now() + (data.expires_in || 3600) * 1000));
+                console.log('[SC] Token refreshed successfully, length:', data.id_token.length);
+                return data.id_token;
             } else {
-                console.log('[SC] Token refresh failed:', data);
+                console.log('[SC] Token refresh failed:', JSON.stringify(data));
                 return null;
             }
         } catch (e) {
@@ -96,7 +109,7 @@
     }
 
     function isLoggedIn() {
-        return !!localStorage.getItem('sc_refresh_token');
+        return !!getRefreshToken();
     }
 
     // ==================== API Requests ====================
@@ -112,17 +125,41 @@
 
     async function scAuthRequest(query, variables) {
         const token = await getAccessToken();
-        if (!token) return null;
+        if (!token) {
+            console.log('[SC] Auth request failed: no token');
+            return null;
+        }
 
-        const res = await fetch(SENSCRITIQUE_API, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${token}`
-            },
-            body: JSON.stringify({ query, variables })
-        });
-        return res.json();
+        console.log('[SC] Auth request with token:', token.substring(0, 50) + '...');
+        console.log('[SC] Query:', query.substring(0, 100));
+        console.log('[SC] Variables:', JSON.stringify(variables));
+
+        // Use Authorization header (no Bearer prefix) - this is how SensCritique expects it
+        try {
+            const res = await fetch(SENSCRITIQUE_API, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': token
+                },
+                body: JSON.stringify({ query, variables })
+            });
+
+            console.log('[SC] Response status:', res.status);
+
+            if (!res.ok) {
+                const text = await res.text();
+                console.log('[SC] Error response:', text);
+                return null;
+            }
+
+            const json = await res.json();
+            console.log('[SC] Response data:', JSON.stringify(json).substring(0, 200));
+            return json;
+        } catch (e) {
+            console.log('[SC] Fetch error:', e);
+            return null;
+        }
     }
 
     // ==================== Data Functions ====================
@@ -187,21 +224,40 @@
     }
 
     async function getUserInfo(scId) {
+        console.log('[SC] getUserInfo called for scId:', scId, 'isLoggedIn:', isLoggedIn());
         if (!isLoggedIn() || !scId) return null;
 
         const cacheKey = 'userinfo:' + scId;
         // Don't cache user info for long - check fresh each time or use short TTL
         if (cache[cacheKey] && cache[cacheKey].ts > Date.now() - 300000) {
+            console.log('[SC] Returning cached user info for', scId);
             return cache[cacheKey].data;
         }
 
         try {
+            console.log('[SC] Fetching user info for scId:', scId);
             const d = await scAuthRequest(PRODUCT_QUERY, { id: scId });
-            const userInfos = d?.data?.product?.userInfos || null;
-            cache[cacheKey] = { data: userInfos, ts: Date.now() };
+
+            if (!d) {
+                console.log('[SC] No response from auth request for', scId);
+                return null;
+            }
+
+            console.log('[SC] Raw response for', scId, ':', JSON.stringify(d));
+
+            const product = d?.data?.product;
+            // date_done is null if not seen, "0000-00-00" if explicitly unset, or a date string if seen
+            const dateDone = product?.date_done;
+            const isDone = dateDone && dateDone !== '0000-00-00' && dateDone !== null;
+            const userInfo = {
+                isDone: isDone,
+                dateDone: dateDone,
+                myRating: product?.myRating
+            };
+            cache[cacheKey] = { data: userInfo, ts: Date.now() };
             saveCache();
-            console.log('[SC] User info for', scId, ':', userInfos);
-            return userInfos;
+            console.log('[SC] User info for', scId, ':', userInfo);
+            return userInfo;
         } catch(e) {
             console.log('[SC] User info error:', e);
             return null;
@@ -209,14 +265,21 @@
     }
 
     async function markAsSeen(scId) {
-        if (!isLoggedIn() || !scId) return false;
+        console.log('[SC] markAsSeen called for:', scId);
+        if (!isLoggedIn() || !scId) {
+            console.log('[SC] markAsSeen: not logged in or no scId');
+            return false;
+        }
         try {
-            const d = await scAuthRequest(PRODUCT_DONE_MUTATION, { productId: scId });
-            console.log('[SC] Marked as seen:', scId, d);
+            // Format today's date as YYYY-MM-DD
+            const today = new Date().toISOString().split('T')[0];
+            console.log('[SC] markAsSeen: calling mutation with date:', today, 'productId:', scId, 'type:', typeof scId);
+            const d = await scAuthRequest(SET_DATE_DONE_MUTATION, { productId: parseInt(scId), date: today });
+            console.log('[SC] Marked as seen response:', JSON.stringify(d));
             // Invalidate cache
             delete cache['userinfo:' + scId];
             saveCache();
-            return !!d?.data?.productDone;
+            return d?.data?.setDateDone === true;
         } catch(e) {
             console.log('[SC] Mark seen error:', e);
             return false;
@@ -224,14 +287,19 @@
     }
 
     async function markAsUnseen(scId) {
-        if (!isLoggedIn() || !scId) return false;
+        console.log('[SC] markAsUnseen called for:', scId);
+        if (!isLoggedIn() || !scId) {
+            console.log('[SC] markAsUnseen: not logged in or no scId');
+            return false;
+        }
         try {
-            const d = await scAuthRequest(PRODUCT_UNDONE_MUTATION, { productId: scId });
-            console.log('[SC] Marked as unseen:', scId, d);
+            console.log('[SC] markAsUnseen: calling mutation with productId:', scId, 'type:', typeof scId);
+            const d = await scAuthRequest(SET_DATE_DONE_MUTATION, { productId: parseInt(scId), date: '' });
+            console.log('[SC] Marked as unseen response:', JSON.stringify(d));
             // Invalidate cache
             delete cache['userinfo:' + scId];
             saveCache();
-            return d?.data?.productUndone !== undefined;
+            return d?.data?.setDateDone === true;
         } catch(e) {
             console.log('[SC] Mark unseen error:', e);
             return false;
@@ -517,5 +585,5 @@
         scan();
     }, 2000);
 
-    console.log('[SC] Plugin loaded v2.0.0');
+    console.log('[SC] Plugin loaded v2.1.0');
 })();
